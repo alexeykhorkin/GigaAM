@@ -1,17 +1,77 @@
 import math
+import random
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import editdistance
 import pytorch_lightning as pl
 import torch
 import torch.distributed as dist
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 from torch import Tensor, nn
 from torchaudio.functional import rnnt_loss as _ta_rnnt_loss
 from torchaudio.transforms import FrequencyMasking, TimeMasking
 
 from gigaam.decoder import CTCHead, RNNTHead
 from gigaam.model import GigaAMASR, GigaAMDualASR
+
+STREAMING_LEFT_CONTEXT = 32
+
+
+def streaming_chunk_frames(encoder: nn.Module, future_ms: int) -> int:
+    """Chunk size in encoder frames for a future context in ms.
+
+    Any context the architecture can run is accepted, whether or not the
+    checkpoint lists it in cfg.streaming (SSL backbones list none): the encoder
+    must be dual-mode (chunked attention), and the chunk must be a positive whole
+    number of frames at every downsampling stage (a multiple of the least common
+    multiple of the downsampling factors).
+    """
+    frame_ms = getattr(encoder, "frame_shift_ms", None)
+    if not getattr(encoder, "dual_mode", False) or not frame_ms:
+        raise ValueError(
+            "Streaming modes need a dual-mode (chunked) encoder, as in the v4_* and "
+            "multilingual_v2_* models and their SSL backbones"
+        )
+    factors = tuple(getattr(encoder, "downsampling_factor", (1,)))
+    stack = math.lcm(*factors)
+    step = int(frame_ms * stack)
+    if future_ms <= 0 or future_ms % step:
+        raise ValueError(
+            f"Unsupported future context {future_ms} ms: use a positive multiple of "
+            f"{step} ms ({frame_ms:g} ms frames x {stack}, the least common multiple "
+            f"of the downsampling factors {factors})"
+        )
+    return int(future_ms // frame_ms)
+
+
+def _listed_contexts(cfg) -> Dict[int, Dict[str, Any]]:
+    """cfg.streaming.contexts by future context in ms (none for SSL backbones)."""
+    streaming = cfg.get("streaming")
+    saved = OmegaConf.to_container(streaming, resolve=True) if streaming else {}
+    return {int(c["future_context_ms"]): c for c in saved.get("contexts", [])}
+
+
+def streaming_left_contexts(cfg, modes: List[int]) -> Dict[int, int]:
+    """Left context per future context: the one in cfg.streaming, which inference
+    uses, else STREAMING_LEFT_CONTEXT."""
+    listed = _listed_contexts(cfg)
+    return {
+        ms: int(listed[ms]["left_context"]) if ms in listed else STREAMING_LEFT_CONTEXT
+        for ms in modes
+    }
+
+
+def record_streaming_contexts(cfg, left_contexts: Dict[int, int]) -> None:
+    """Add trained future contexts, with their left contexts, to cfg.streaming.
+
+    Streaming inference and ONNX export look the contexts up there, so a model
+    fine-tuned in a new mode (or from an SSL backbone) can run it afterwards.
+    """
+    contexts = _listed_contexts(cfg)
+    for ms, left in left_contexts.items():
+        contexts.setdefault(ms, {"future_context_ms": ms, "left_context": left})
+    with open_dict(cfg):
+        cfg.streaming = {"contexts": [contexts[ms] for ms in sorted(contexts)]}
 
 
 class GigaAMFineTuner(pl.LightningModule):
@@ -34,8 +94,28 @@ class GigaAMFineTuner(pl.LightningModule):
         cli_args: Optional[Dict[str, Any]] = None,
         language: Optional[str] = None,
         head_lr_multiplier: float = 1.0,
+        streaming_modes: Optional[List[int]] = None,
+        val_streaming_modes: Optional[List[int]] = None,
     ):
         super().__init__()
+        # Future contexts in ms sampled per training batch (0 = full context) and
+        # extra ones to validate in; the trained ones are saved in the model cfg.
+        self._streaming_modes = [int(ms) for ms in streaming_modes or []]
+        self._val_streaming_modes = sorted(
+            {int(ms) for ms in val_streaming_modes or [] if ms}
+        )
+        self._chunk_frames = {
+            ms: streaming_chunk_frames(model.encoder, ms)
+            for ms in set(self._streaming_modes + self._val_streaming_modes)
+            if ms
+        }
+        # Same left context as inference will use: from cfg.streaming, else default.
+        self._left_context = streaming_left_contexts(
+            model.cfg, list(self._chunk_frames)
+        )
+        trained = {ms: self._left_context[ms] for ms in self._streaming_modes if ms}
+        if trained:
+            record_streaming_contexts(model.cfg, trained)
         self.save_hyperparameters(ignore=["model", "cli_args"])
         if cli_args is not None:
             self.save_hyperparameters(cli_args)
@@ -66,6 +146,7 @@ class GigaAMFineTuner(pl.LightningModule):
         )
         self.hparams["language"] = self._language
         self._blank_id = blank_id
+        self._val_mode_errors: Dict[int, List[float]] = {}
         self._rnnt_subbatch_size = rnnt_subbatch_size
         self._freeze_encoder_epochs = freeze_encoder_epochs
 
@@ -158,7 +239,9 @@ class GigaAMFineTuner(pl.LightningModule):
             fused_log_softmax=True,
         )
 
-    def _encode(self, wavs: Tensor, wav_lens: Tensor) -> Tuple[Tensor, Tensor]:
+    def _encode(
+        self, wavs: Tensor, wav_lens: Tensor, future_ms: Optional[int] = None
+    ) -> Tuple[Tensor, Tensor]:
         amp_dev = next(self.parameters()).device.type
         with torch.amp.autocast(amp_dev, enabled=False):
             features, feat_lens = self.preprocessor(wavs.float(), wav_lens)
@@ -173,6 +256,14 @@ class GigaAMFineTuner(pl.LightningModule):
             else None
         )
         kwargs = {"lang_embedding": embedding} if embedding is not None else {}
+        if future_ms is None and self.training and self._streaming_modes:
+            future_ms = random.choice(self._streaming_modes)
+        if future_ms:
+            # Same chunk-masked pass the model uses for streaming inference.
+            kwargs.update(
+                chunk_size=self._chunk_frames[future_ms],
+                left_context=self._left_context[future_ms],
+            )
         with torch.set_grad_enabled(
             torch.is_grad_enabled() and not self._encoder_frozen()
         ):
@@ -330,6 +421,12 @@ class GigaAMFineTuner(pl.LightningModule):
         errs, wds = self._errors(encoded, enc_lens, labels)
         self._val_errors += errs
         self._val_words += wds
+        for ms in self._val_streaming_modes:
+            enc_s, len_s = self._encode(wavs, wav_lens, future_ms=ms)
+            errs, wds = self._errors(enc_s, len_s, labels)
+            total = self._val_mode_errors.setdefault(ms, [0, 0])
+            total[0] += errs
+            total[1] += wds
         self.log("val/loss", loss, sync_dist=True, batch_size=wavs.size(0))
 
     def on_validation_epoch_end(self):
@@ -339,6 +436,16 @@ class GigaAMFineTuner(pl.LightningModule):
             dist.all_reduce(errs_t, op=dist.ReduceOp.SUM)
             dist.all_reduce(wds_t, op=dist.ReduceOp.SUM)
         self._val_errors = self._val_words = 0
+        for ms in self._val_streaming_modes:
+            e, w = self._val_mode_errors.pop(ms, [0, 0])
+            mode_t = torch.tensor([e, w], device=self.device, dtype=torch.float64)
+            if self.trainer.world_size > 1 and dist.is_initialized():
+                dist.all_reduce(mode_t, op=dist.ReduceOp.SUM)
+            if mode_t[1].item() > 0:
+                mode_wer = (mode_t[0] / mode_t[1]).item()
+                self.log(f"val/wer_s{ms}", mode_wer, sync_dist=False)
+                if self.trainer.is_global_zero:
+                    print(f"  [val] streaming {ms} ms: val/wer={mode_wer:.4f}")
         if wds_t.item() <= 0:
             return
         wer = (errs_t / wds_t).item()
